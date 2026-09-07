@@ -1,4 +1,3 @@
-"""sharecfg Lua 索引/表达式/namecode 解析。"""
 import os
 import re
 
@@ -170,11 +169,6 @@ def _resolve_namecodes(text, name_map):
         return name_map.get(int(m.group(1)), m.group(0))
 
     return re.sub(r"\{namecode:(\d+)\}", rep, text)
-
-
-# --------------------------------------------------------------------------
-# 流式字节码记录 -> 字段
-# --------------------------------------------------------------------------
 
 
 def _parse_expression_defaults(out_root):

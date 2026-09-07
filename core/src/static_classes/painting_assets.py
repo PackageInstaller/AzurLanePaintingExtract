@@ -1,11 +1,10 @@
 """Unity AssetBundle 立绘还原与表情贴图。"""
+
 import os
 import struct
 
 import UnityPy
 from PIL import Image
-
-
 
 UNITY_FALLBACK = "2022.3.62f3"
 HEADER64 = b"\x1bLJ\x02\x0a"
@@ -75,7 +74,9 @@ def _decode_vertices(vd):
     stream_base = {}
     base = 0
     for s in sorted(by_stream):
-        stride = max(_chan(c, "offset") + _chan(c, "dimension") * 4 for c in by_stream[s])
+        stride = max(
+            _chan(c, "offset") + _chan(c, "dimension") * 4 for c in by_stream[s]
+        )
         stream_base[s] = (base, stride)
         base += stride * n
 
@@ -138,7 +139,7 @@ def _sprite_internal_vertex_count(sprite):
         return 0
 
 
-def _stitch(mesh, tex_img, canvas_size=None):
+def _stitch(mesh, tex_img, canvas_size=None, clip=True):
     verts, idx = _decode_mesh(mesh)
     w, h = tex_img.size
     # 与原版 image_deal.py 一致:
@@ -146,7 +147,15 @@ def _stitch(mesh, tex_img, canvas_size=None):
     draw_raw = [(int(round(x)), int(round(y))) for x, y, z, u, v in verts]
     uv = [(round(u * w), round((1.0 - v) * h)) for x, y, z, u, v in verts]
     if canvas_size:
-        x_pic, y_pic = int(canvas_size[0]), int(canvas_size[1])
+        if clip:
+            # 严格按 rawSize 裁剪 (key 底图画布固定为 rawSize)
+            x_pic, y_pic = int(canvas_size[0]), int(canvas_size[1])
+        else:
+            # 扩展画布到网格完整包围盒: 部分 MeshImage 的顶点超出 rawSize
+            # (如白凤人物层头部), Unity 的 RectTransform 不裁剪 mesh, 游戏内正常;
+            # 提取器若按 rawSize 裁剪会把越界三角形 (头部) 丢掉
+            x_pic = max(int(canvas_size[0]), max(x for x, y in draw_raw))
+            y_pic = max(int(canvas_size[1]), max(y for x, y in draw_raw))
     else:
         x_pic = max(x for x, y in draw_raw)
         y_pic = max(y for x, y in draw_raw)
@@ -581,14 +590,20 @@ def _prefab_extra_layers(out_root, prefab_key):
             if obj.type.name == "RectTransform":
                 rt_obj[obj.path_id] = obj
 
-        def append_go(go, tt, layers, seen):
+        def append_go(
+            go, tt, layers, seen, parent_off=(0.0, 0.0), parent_scale=(1.0, 1.0)
+        ):
             if go in seen or go == key_go:
                 return
             nm = gname.get(go) or ""
             if _skip_layer_name(nm):
                 return
             mb = next(
-                (m for m in mb_by_go.get(go, []) if "m_Sprite" in m or "mRawSpriteSize" in m),
+                (
+                    m
+                    for m in mb_by_go.get(go, [])
+                    if "m_Sprite" in m or "mRawSpriteSize" in m
+                ),
                 None,
             )
             if mb is None:
@@ -598,10 +613,23 @@ def _prefab_extra_layers(out_root, prefab_key):
                 return
             raw = mb.get("mRawSpriteSize") or {}
             seen.add(go)
+            # layers 容器常带 anchoredPosition 偏移; 子层坐标相对 layers,
+            # 必须折到 key 本地, 否则人物/_rw 与 face (key 直属子节点) 错位
+            rt = _rt_info(tt)
+            psx, psy = parent_scale
+            rt["pos"] = {
+                "x": parent_off[0] + rt["pos"]["x"] * psx,
+                "y": parent_off[1] + rt["pos"]["y"] * psy,
+            }
+            rt["scale"] = {
+                "x": rt["scale"]["x"] * psx,
+                "y": rt["scale"]["y"] * psy,
+                "z": rt["scale"].get("z", 1.0),
+            }
             layers.append(
                 {
                     "name": nm,
-                    "rt": _rt_info(tt),
+                    "rt": rt,
                     "raw": raw,
                     "delta": (
                         mb.get("delta_offset_x", 0.0),
@@ -622,6 +650,10 @@ def _prefab_extra_layers(out_root, prefab_key):
             go = (tt.get("m_GameObject") or {}).get("m_PathID")
             nm = (gname.get(go) or "").lower()
             if nm == "layers" and go in rt_by_go:
+                # stretch layers: pivot/center = key 中心 + layers.anchoredPosition
+                lrt = _rt_info(rt_by_go[go])
+                loff = (lrt["pos"]["x"], lrt["pos"]["y"])
+                lscale = (lrt["scale"]["x"], lrt["scale"]["y"])
                 for cptr in rt_by_go[go].get("m_Children") or []:
                     cobj = rt_obj.get(cptr.get("m_PathID"))
                     if cobj is None:
@@ -632,6 +664,8 @@ def _prefab_extra_layers(out_root, prefab_key):
                         ctt,
                         layers,
                         seen,
+                        parent_off=loff,
+                        parent_scale=lscale,
                     )
             else:
                 append_go(go, tt, layers, seen)
@@ -689,6 +723,7 @@ def _composite_paint_layers(out_root, prefab_key, base_img):
                 path,
                 raw_size=raw_size,
                 use_mesh=layer.get("use_mesh"),
+                clip=False,  # 子层允许网格超出 rawSize (头部/武器等), 不能裁
             )
         except Exception:
             continue
@@ -698,15 +733,42 @@ def _composite_paint_layers(out_root, prefab_key, base_img):
         if box is None:
             continue
         x, y, w, h = box
-        if piece.size != (w, h):
-            piece = piece.resize((w, h), Image.BILINEAR)
-        # 1px 取整误差夹到现有画布, 避免无意义放大
-        cx0, cy0 = max(0, x), max(0, y)
-        cx1, cy1 = min(out.width, x + w), min(out.height, y + h)
-        if cx1 <= cx0 or cy1 <= cy0:
-            continue
-        src = piece.crop((cx0 - x, cy0 - y, cx1 - x, cy1 - y)).convert("RGBA")
-        out.alpha_composite(src, (cx0, cy0))
+        raw = layer.get("raw") or {}
+        # 网格包围盒可能超过 rawSize: piece 比 raw 大, 需按 rect/raw 比例整体放置
+        # (raw 原点 mesh(0,0) 落在 piece 像素 (0, piece.height), 即 key 画布 box 底边)
+        if (
+            raw.get("x")
+            and raw.get("y")
+            and (piece.width > int(raw["x"]) + 1 or piece.height > int(raw["y"]) + 1)
+        ):
+            rw0, rh0 = int(raw["x"]), int(raw["y"])
+            sx, sy = w / rw0, h / rh0
+            dst_w = max(1, round(piece.width * sx))
+            dst_h = max(1, round(piece.height * sy))
+            # 整块 piece 以 raw 原点(底边)对齐 box 底边: 越界部分按比例上下/左右延伸
+            dst_x = x
+            dst_y = round((y + h) - sy * piece.height)
+            if piece.size != (dst_w, dst_h):
+                piece = piece.resize((dst_w, dst_h), Image.BILINEAR)
+            cx0, cy0 = max(0, dst_x), max(0, dst_y)
+            cx1, cy1 = min(out.width, dst_x + dst_w), min(out.height, dst_y + dst_h)
+            if cx1 <= cx0 or cy1 <= cy0:
+                continue
+            src = piece.crop(
+                (cx0 - dst_x, cy0 - dst_y, cx1 - dst_x, cy1 - dst_y)
+            ).convert("RGBA")
+            out.alpha_composite(src, (cx0, cy0))
+        else:
+            # 普通情况: piece 等于 rawSize, 拉伸到 rect box 即可
+            if piece.size != (w, h):
+                piece = piece.resize((w, h), Image.BILINEAR)
+            # 1px 取整误差夹到现有画布, 避免无意义放大
+            cx0, cy0 = max(0, x), max(0, y)
+            cx1, cy1 = min(out.width, x + w), min(out.height, y + h)
+            if cx1 <= cx0 or cy1 <= cy0:
+                continue
+            src = piece.crop((cx0 - x, cy0 - y, cx1 - x, cy1 - y)).convert("RGBA")
+            out.alpha_composite(src, (cx0, cy0))
     return out
 
 
@@ -940,7 +1002,7 @@ def restore_prefab_painting(out_root, prefab_key):
     return img
 
 
-def restore_bundle(path, bust=False, raw_size=None, use_mesh=None):
+def restore_bundle(path, bust=False, raw_size=None, use_mesh=None, clip=True):
     UnityPy.config.FALLBACK_UNITY_VERSION = UNITY_FALLBACK
     env = UnityPy.load(path)
     tex = sprite = None
@@ -964,11 +1026,13 @@ def restore_bundle(path, bust=False, raw_size=None, use_mesh=None):
         if want:
             mesh = next((m for pid, m in meshes if pid == want), None)
         if mesh is None:
+
             def _vcount(item):
                 try:
                     return item[1].m_VertexData.m_VertexCount
                 except Exception:
                     return 0
+
             mesh = max(meshes, key=_vcount)[1]
     if tex is None and mesh is not None and not bust:
         # 只有 Mesh 的包: 从同名基础贴图包找 Texture2D 配对
@@ -977,9 +1041,7 @@ def restore_bundle(path, bust=False, raw_size=None, use_mesh=None):
             base = base[: -len("_tex")]
         parts = base.split("_")
         for i in range(len(parts) - 1, 0, -1):
-            cand = os.path.join(
-                os.path.dirname(path), "_".join(parts[:i]) + "_tex"
-            )
+            cand = os.path.join(os.path.dirname(path), "_".join(parts[:i]) + "_tex")
             if not os.path.isfile(cand):
                 continue
             try:
@@ -999,11 +1061,9 @@ def restore_bundle(path, bust=False, raw_size=None, use_mesh=None):
         # (外部 Mesh 是全屏/立绘层用的, 拼出来会碎)
         return _crop_sprite(tex, sprite)
     # prefab MeshImage.mMesh 为空: 游戏走 Image 默认四边形, 不要按包内 Mesh 拼
-    prefab_mesh = (
-        use_mesh if use_mesh is not None else _tex_prefab_uses_mesh(path)
-    )
+    prefab_mesh = use_mesh if use_mesh is not None else _tex_prefab_uses_mesh(path)
     if mesh is not None and prefab_mesh is not False:
-        return _stitch(mesh, tex, canvas_size=raw_size)
+        return _stitch(mesh, tex, canvas_size=raw_size, clip=clip)
     if (
         sprite is not None
         and _sprite_internal_vertex_count(sprite) > 4
@@ -1019,4 +1079,3 @@ def _is_blank_image(img):
         return extrema is None or extrema[1] < 8
     except Exception:
         return False
-

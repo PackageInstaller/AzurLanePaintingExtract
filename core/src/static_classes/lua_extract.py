@@ -1,11 +1,3 @@
-"""从 scripts64 中只提取需要的 sharecfg Lua 表 (arm64)。
-
-不需要全量反编译 4 万多个脚本, 只要:
-    painting_filte_map.lua     立绘 key -> 资源组
-    name_code.lua              {namecode:N} 中文名
-    ship_skin_expression.lua   表情差分表
-"""
-
 import hashlib
 import json
 import os
@@ -30,7 +22,6 @@ NEEDED_LUA = {
 }
 STATE_FILE = "version.json"
 SCRIPTS_NAME = "scripts64"
-# GGET/GSET 与 tools 2026-08-18 对齐; 改转换器时递增以强制重抽
 LUA_CONVERT_VER = 2
 
 

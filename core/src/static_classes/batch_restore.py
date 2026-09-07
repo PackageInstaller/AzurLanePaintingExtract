@@ -1,12 +1,3 @@
-"""
-碧蓝航线立绘批量还原编排入口。
-
-拆分说明:
-    datatables.py         sharecfg Lua 索引/表达式/namecode 解析
-    skin_map.py           皮肤/舰船名映射构建 (sharecfgdata 流式字节码)
-    painting_assets.py    Unity AssetBundle 还原与表情贴图
-    naming.py             输出命名
-"""
 import hashlib
 import json
 import os

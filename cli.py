@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 AzurLanePaintingExtract CLI
 
@@ -71,7 +69,7 @@ def main():
             include_n=args.n,
         )
     elif args.cmd == "restore":
-        img = batch_restore.restore_bundle(args.tex, bust=args.bust)
+        img = batch_restore.restore_bundle(args.tex, bust=args.bust, clip=False)
         if img is None:
             print("无贴图, 跳过")
             sys.exit(1)

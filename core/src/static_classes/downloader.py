@@ -1,10 +1,3 @@
-"""碧蓝航线立绘资源增量下载。
-
-只同步 painting/、paintingface/、sharecfgdata/ 与 scripts64 (64 位脚本)
-每次运行先与登录服握手取最新清单, 对比本地 md5, 缺失/变化的
-直接写回 Assets (覆盖), 返回本次更新的 *_tex 文件名列表。
-"""
-
 import hashlib
 import os
 import re
