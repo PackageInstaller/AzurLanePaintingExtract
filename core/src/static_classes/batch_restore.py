@@ -269,13 +269,12 @@ def run(
             if (
                 force_all
                 or prefab_key not in state
-                or not os.path.exists(dst)
                 or any(s in up for s in srcs)
             ):
                 need.append(job)
         paint_jobs = need
         console.print(
-            f"[cyan]待转换 {len(paint_jobs)} 张立绘 (含资产更新/未转换/输出缺失)[/cyan]"
+            f"[cyan]待转换 {len(paint_jobs)} 张立绘 (含资产更新/未转换)[/cyan]"
         )
     if limit:
         paint_jobs = paint_jobs[:limit]
