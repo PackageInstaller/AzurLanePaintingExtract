@@ -31,6 +31,10 @@ from .skin_map import PAINTING_OUT, _build_skin_map
 
 console = Console()
 
+# 立绘还原算法版本: 变更拼接/叠层/资源解析逻辑时 +1, 让增量转换重跑旧结果
+_RESTORE_VER = 4
+
+
 def _name_tokens(name):
     return name.split("_")
 
@@ -82,11 +86,23 @@ def _job_sources(out_root, prefab_key):
     return out
 
 
-def run(out_root, jobs=8, limit=None, sync=True, full=False, include_hx=False, include_n=False):
+def run(
+    out_root,
+    jobs=8,
+    limit=None,
+    sync=True,
+    full=False,
+    include_hx=False,
+    include_n=False,
+    export_extra=True,
+    only=None,
+):
     """同步并还原立绘: 默认先检查更新, 只转换有更新的立绘。
 
     include_hx: 为 True 时额外导出 _hx 和谐立绘; 默认跳过。
     include_n: 为 True 时额外导出 _n 局部背景立绘; 默认跳过。
+    export_extra: 为 False 时不导出表情差分 (_表情N), 快速测试用。
+    only: 逗号分隔的立绘 key, 只转换这些 key。
     """
     UnityPy.config.FALLBACK_UNITY_VERSION = UNITY_FALLBACK
 
@@ -186,6 +202,13 @@ def run(out_root, jobs=8, limit=None, sync=True, full=False, include_hx=False, i
             if include_n and os.path.isfile(os.path.join(painting_dir, key + "_n_hx")):
                 paint_jobs.append((key, key + "_n_hx", "n_hx"))
 
+    if only:
+        wanted = {k.strip().lower() for k in only.split(",") if k.strip()}
+        paint_jobs = [
+            j for j in paint_jobs if j[0].lower() in wanted or j[1].lower() in wanted
+        ]
+        console.print(f"[cyan]--only 过滤: 只转换 {len(paint_jobs)} 个 key[/cyan]")
+
     main_groups = {}
     for key, prefab_key, variant in paint_jobs:
         ship, name = output_name(key, key, skins, ship_names, name_map)
@@ -229,6 +252,13 @@ def run(out_root, jobs=8, limit=None, sync=True, full=False, include_hx=False, i
             state = json.load(open(state_path, encoding="utf-8"))
         except Exception:
             state = {}
+    # 还原算法版本变化: 旧结果 (画布/叠层可能不同) 全部重算
+    force_all = state.get("__restore_ver__") != _RESTORE_VER
+    if force_all:
+        console.print(
+            f"[cyan]还原算法版本更新 ({state.get('__restore_ver__')} -> {_RESTORE_VER}), 重新转换全部立绘[/cyan]"
+        )
+        state = {}
     up = set(updated or [])
     if not full:
         need = []
@@ -237,7 +267,8 @@ def run(out_root, jobs=8, limit=None, sync=True, full=False, include_hx=False, i
             dst = os.path.join(out_dir, planned[job])
             srcs = _job_sources(out_root, prefab_key)
             if (
-                prefab_key not in state
+                force_all
+                or prefab_key not in state
                 or not os.path.exists(dst)
                 or any(s in up for s in srcs)
             ):
@@ -271,13 +302,24 @@ def run(out_root, jobs=8, limit=None, sync=True, full=False, include_hx=False, i
         rel = planned[job]
         dst = os.path.join(out_dir, rel)
         try:
-            img = restore_prefab_painting(out_root, prefab_key)
+            img, layout = restore_prefab_painting(
+                out_root, prefab_key, return_layout=True
+            )
             if img is None or _is_blank_image(img):
                 return prefab_key, None, "SKIP"
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             img.save(dst)
             default = expr_defaults.get(key) or expr_defaults.get(prefab_key)
-            apply_prefab_faces(out_root, key, prefab_key, img, default, dst)
+            apply_prefab_faces(
+                out_root,
+                key,
+                prefab_key,
+                img,
+                default,
+                dst,
+                layout,
+                export_extra=export_extra,
+            )
             return prefab_key, rel, None
         except Exception as e:
             return prefab_key, None, f"{type(e).__name__}: {e}"
@@ -308,6 +350,7 @@ def run(out_root, jobs=8, limit=None, sync=True, full=False, include_hx=False, i
                     ok += 1
                     state[fname] = True
 
+    state["__restore_ver__"] = _RESTORE_VER
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 

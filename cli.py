@@ -20,6 +20,7 @@ import os
 import sys
 
 from core.src.static_classes import batch_restore
+from core.src.static_classes.painting_assets import restore_bundle
 
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -52,6 +53,16 @@ def main():
         action="store_true",
         help="导出 _n 局部背景立绘 (默认跳过)",
     )
+    p.add_argument(
+        "--no-expr",
+        action="store_true",
+        help="不导出表情差分 (_表情N), 只保留主图, 便于快速测试",
+    )
+    p.add_argument(
+        "--only",
+        default=None,
+        help="只转换指定立绘 key (逗号分隔, 如 --only xiangbin_h), 便于快速测试",
+    )
 
     p = sub.add_parser("restore", help="还原单个 *_tex 包")
     p.add_argument("tex", help="Assets/painting/*_tex 路径")
@@ -67,9 +78,11 @@ def main():
             full=args.full,
             include_hx=args.hx,
             include_n=args.n,
+            export_extra=not args.no_expr,
+            only=args.only,
         )
     elif args.cmd == "restore":
-        img = batch_restore.restore_bundle(args.tex, bust=args.bust, clip=False)
+        img = restore_bundle(args.tex, bust=args.bust, clip=False)
         if img is None:
             print("无贴图, 跳过")
             sys.exit(1)

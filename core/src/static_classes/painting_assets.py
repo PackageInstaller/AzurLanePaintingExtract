@@ -1,6 +1,7 @@
 """Unity AssetBundle 立绘还原与表情贴图。"""
 
 import os
+import re
 import struct
 
 import UnityPy
@@ -450,6 +451,8 @@ def _skip_layer_name(nm):
 
 _tex_index_cache = {}
 
+_cab_cache = {}
+
 
 def _painting_tex_index(painting_dir):
     """小写名 -> 实际 *_tex 路径, 避免 Linux 下 2B_rw / 2b_rw 对不上。"""
@@ -477,8 +480,108 @@ def _find_tex(painting_dir, name):
     return _painting_tex_index(painting_dir).get((name + "_tex").lower())
 
 
+def _bundle_cab(path):
+    """UnityFS 包内部 SerializedFile 名 (CAB-xxx)。"""
+    if path in _cab_cache:
+        return _cab_cache[path]
+    cab = None
+    try:
+        UnityPy.config.FALLBACK_UNITY_VERSION = UNITY_FALLBACK
+        env = UnityPy.load(path)
+        for key, f in env.files.items():
+            names = list(f.files) if hasattr(f, "files") else [key]
+            for nm in names:
+                if str(nm).startswith("CAB-"):
+                    cab = str(nm)
+                    break
+            if cab:
+                break
+    except Exception:
+        cab = None
+    _cab_cache[path] = cab
+    return cab
+
+
+def _prefab_node_cabs(prefab_path):
+    """prefab 里各 MeshImage 节点引用的外部包: {节点名小写: CAB 名}。
+
+    官方 prefab 用 m_Sprite/mMesh 的 m_FileID 指向外部 AssetBundle
+    (SerializedFile.externals), 每个 *_tex 包内部文件名是 CAB-xxx。
+    皮肤的资源包名不一定等于节点名 (如 xiangbin_h 的底图在
+    xiangbin_h_1_tex 里), 按这张依赖表才能准确还原。
+    """
+    if not os.path.isfile(prefab_path):
+        return {}
+    try:
+        UnityPy.config.FALLBACK_UNITY_VERSION = UNITY_FALLBACK
+        env = UnityPy.load(prefab_path)
+    except Exception:
+        return {}
+    cabs = {}
+    for key, f in env.files.items():
+        sfs = list(f.files.values()) if hasattr(f, "files") else [f]
+        for sf in sfs:
+            for i, e in enumerate(getattr(sf, "externals", None) or []):
+                m = re.search(r"CAB-[0-9a-fA-F]+", str(getattr(e, "path", "") or ""))
+                if m:
+                    cabs.setdefault(i + 1, m.group(0))
+    if not cabs:
+        return {}
+    gname = {}
+    for obj in env.objects:
+        if obj.type.name == "GameObject":
+            try:
+                gname[obj.path_id] = obj.read().m_Name
+            except Exception:
+                pass
+    out = {}
+    for obj in env.objects:
+        if obj.type.name != "MonoBehaviour":
+            continue
+        try:
+            tt = obj.read_typetree()
+        except Exception:
+            continue
+        nm = gname.get((tt.get("m_GameObject") or {}).get("m_PathID"))
+        if not nm:
+            continue
+        for field in ("m_Sprite", "mMesh"):
+            if field not in tt:
+                continue
+            cab = cabs.get(((tt.get(field) or {}).get("m_FileID") or 0))
+            if cab:
+                out.setdefault(str(nm).lower(), cab)
+                break
+    return out
+
+
+def _find_tex_by_cab(painting_dir, names, cab):
+    """在 <name>*_tex 里找内部 CAB 名匹配的包 (names 为候选前缀)。"""
+    if not cab:
+        return None
+    try:
+        files = sorted(os.listdir(painting_dir))
+    except OSError:
+        return None
+    lows = [n.lower() for n in names if n]
+    for low in lows:
+        for fn in files:
+            if not fn.endswith("_tex"):
+                continue
+            base = fn[: -len("_tex")].lower()
+            if base != low and not base.startswith(low + "_"):
+                continue
+            path = os.path.join(painting_dir, fn)
+            if _bundle_cab(path) == cab:
+                return path
+    return None
+
+
 def _prefab_key_tex_path(painting_dir, prefab_key):
-    """key 层 *_tex。_hx prefab 常没有独立底图, 复用未和谐 key/_n。"""
+    """key 层 *_tex。_hx prefab 常没有独立底图, 复用未和谐 key/_n。
+
+    没有 <key>_tex 的皮肤 (如 xiangbin_h) 按 prefab 依赖表反查。
+    """
     cands = [prefab_key]
     if prefab_key.endswith("_n_hx"):
         cands.append(prefab_key[: -len("_hx")])
@@ -490,6 +593,15 @@ def _prefab_key_tex_path(painting_dir, prefab_key):
             continue
         seen.add(n)
         path = _find_tex(painting_dir, n)
+        if path:
+            return path
+    prefab = os.path.join(painting_dir, prefab_key)
+    node_cabs = _prefab_node_cabs(prefab)
+    for n in cands:
+        cab = node_cabs.get(n.lower())
+        if not cab:
+            continue
+        path = _find_tex_by_cab(painting_dir, [n, prefab_key], cab)
         if path:
             return path
     return None
@@ -532,6 +644,12 @@ def _layer_tex_path(painting_dir, layer_name, prefab_key):
         path = _find_tex(painting_dir, n)
         if path:
             return path
+    # 名称对不上时按 prefab 依赖表反查 (节点 m_Sprite -> CAB -> 本地包)
+    cab = _prefab_node_cabs(os.path.join(painting_dir, prefab_key)).get(
+        (layer_name or "").lower()
+    )
+    if cab:
+        return _find_tex_by_cab(painting_dir, [layer_name, prefab_key], cab)
     return None
 
 
@@ -675,9 +793,13 @@ def _prefab_extra_layers(out_root, prefab_key):
 
 
 def _layer_box_on_key(layer, canvas_size):
-    """layers 子层在 key raw 画布上的 (x, y, w, h), y 向下。"""
+    """layers 子层在 key 画布上的 (x, y, w, h), y 向下。
+
+    key 画布 = key 层 Art 的像素尺寸 (有 mesh 时即 mRawSpriteSize,
+    mMesh=0 的纯 Sprite 层是 Sprite.m_Rect 尺寸)。
+    """
     key_rt = layer["key"]["rt"]
-    raw = layer["key"]["raw"]
+    raw = layer["key"].get("canvas") or layer["key"]["raw"]
     if not raw.get("x") or not raw.get("y"):
         return None
     src_cx = (0.5 - key_rt["pivot"]["x"]) * key_rt["size"]["x"]
@@ -705,17 +827,64 @@ def _layer_box_on_key(layer, canvas_size):
     return (round(x), round(y), max(1, round(rw)), max(1, round(rh)))
 
 
-def _composite_paint_layers(out_root, prefab_key, base_img):
-    """把 prefab layers 子层叠到 key 底图上 (游戏实例化整棵 prefab 的效果)。"""
-    layers = _prefab_extra_layers(out_root, prefab_key)
-    if not layers:
-        return base_img
+def _layer_boxes_on_canvas(out_root, prefab_key, key_canvas_size, layers=None):
+    """[(layer, tex_path, box)]: prefab 子层在 key 画布上的位置。"""
     painting_dir = os.path.join(out_root, "Assets", "painting")
-    out = base_img.convert("RGBA")
-    for layer in layers:
+    out = []
+    for layer in layers if layers is not None else _prefab_extra_layers(
+        out_root, prefab_key
+    ):
+        # key 画布按实际还原尺寸 (纯 Sprite 的 key 层不是 mRawSpriteSize)
+        layer["key"]["canvas"] = {
+            "x": float(key_canvas_size[0]),
+            "y": float(key_canvas_size[1]),
+        }
         path = _layer_tex_path(painting_dir, layer["name"], prefab_key)
         if not path:
             continue
+        box = _layer_box_on_key(layer, key_canvas_size)
+        if box is None:
+            continue
+        out.append((layer, path, box))
+    return out
+
+
+def _canvas_union(key_canvas_size, boxes):
+    """画布扩到包住全部子层, 返回 ((w, h), key 层偏移)。"""
+    minx = min([0] + [b[0] for _, _, b in boxes])
+    miny = min([0] + [b[1] for _, _, b in boxes])
+    maxx = max([key_canvas_size[0]] + [b[0] + b[2] for _, _, b in boxes])
+    maxy = max([key_canvas_size[1]] + [b[1] + b[3] for _, _, b in boxes])
+    return (maxx - minx, maxy - miny), (-minx, -miny)
+
+
+def _paint_layout(out_root, prefab_key, key_canvas_size, layers=None):
+    """立绘画布布局: 画布 = key 画布 ∪ 全部子层 box。
+
+    Unity 的 RectTransform 不裁剪 mesh: 子层超出 key 画布的部分 (如
+    kaiersheng_jz 的左右两侧) 在游戏里照画, 只按 key 画布裁剪会丢内容。
+    """
+    boxes = _layer_boxes_on_canvas(out_root, prefab_key, key_canvas_size, layers)
+    size, offset = _canvas_union(key_canvas_size, boxes)
+    return {
+        "boxes": boxes,
+        "canvas": size,
+        "key_canvas": (key_canvas_size[0], key_canvas_size[1]),
+        "offset": offset,
+    }
+
+
+def _composite_paint_layers(out_root, prefab_key, base_img, layout=None):
+    """把 prefab layers 子层叠到 key 底图上 (游戏实例化整棵 prefab 的效果)。"""
+    layout = layout or _paint_layout(out_root, prefab_key, base_img.size)
+    boxes = layout["boxes"]
+    if not boxes:
+        return base_img
+    size = layout["canvas"]
+    ox, oy = layout["offset"]
+    out = Image.new("RGBA", size, (0, 0, 0, 0))
+    out.alpha_composite(base_img.convert("RGBA"), (ox, oy))
+    for layer, path, box in boxes:
         raw = layer.get("raw") or {}
         raw_size = (raw["x"], raw["y"]) if raw.get("x") and raw.get("y") else None
         try:
@@ -729,15 +898,17 @@ def _composite_paint_layers(out_root, prefab_key, base_img):
             continue
         if piece is None:
             continue
-        box = _layer_box_on_key(layer, out.size)
-        if box is None:
-            continue
         x, y, w, h = box
+        x += ox
+        y += oy
         raw = layer.get("raw") or {}
         # 网格包围盒可能超过 rawSize: piece 比 raw 大, 需按 rect/raw 比例整体放置
         # (raw 原点 mesh(0,0) 落在 piece 像素 (0, piece.height), 即 key 画布 box 底边)
+        # 纯 Sprite 层 (mMesh=0) 走 Image 默认四边形, prefab 的 mRawSpriteSize
+        # 可能已过期 (如 i404 的 bj 层), 不能按它缩放, 直接拉伸到 box。
         if (
-            raw.get("x")
+            layer.get("use_mesh")
+            and raw.get("x")
             and raw.get("y")
             and (piece.width > int(raw["x"]) + 1 or piece.height > int(raw["y"]) + 1)
         ):
@@ -772,12 +943,15 @@ def _composite_paint_layers(out_root, prefab_key, base_img):
     return out
 
 
-def _face_placement(out_root, key, canvas_size, target_layer="key"):
+def _face_placement(
+    out_root, key, canvas_size, target_layer="key", key_canvas=None, offset=(0, 0)
+):
     """由 prefab 计算 face 节点在指定主立绘画布上的位置与尺寸 (像素)。
 
     游戏把 face 作为 key 层的子节点; key 层按 MeshImage.OnPopulateMesh
     (meshVertex + (-pivot*rawSize + delta)) * (rect/rawSize) 反算,
-    返回 rawSize 画布坐标。
+    返回 key 画布坐标; key_canvas/offset 给出 key 画布在输出画布里的位置
+    (画布可能被 layers 撑大, 见 _paint_layout)。
     rw 层: 保留旧的世界坐标换算 (近似), 且多数 _rw 已含默认脸。
     """
     key = _resolve_prefab_key(out_root, key)
@@ -844,7 +1018,10 @@ def _face_placement(out_root, key, canvas_size, target_layer="key"):
             raw = layer_raw.get("key")
             if not raw or not raw.get("x") or not raw.get("y"):
                 return None
-            rx, ry = raw["x"], raw["y"]
+            if key_canvas and key_canvas[0] and key_canvas[1]:
+                rx, ry = float(key_canvas[0]), float(key_canvas[1])
+            else:
+                rx, ry = raw["x"], raw["y"]
             # MeshImage.OnPopulateMesh:
             #   screenLocal = (meshVertex + (-pivot*raw + delta)) * (rect/raw)
             # => meshVertex = screenLocal / (rect/raw) - (-pivot*raw + delta)
@@ -861,10 +1038,13 @@ def _face_placement(out_root, key, canvas_size, target_layer="key"):
             num_y = -src["pivot"]["y"] * ry + dy
             mx = face_local[0] / val_x - num_x
             my = face_local[1] / val_y - num_y
-            py = canvas_size[1] - my  # canvas == rawSize
+            py = offset[1] + ry - my
             fw = face_rt.get("m_SizeDelta")["x"] / val_x
             fh = face_rt.get("m_SizeDelta")["y"] / val_y
-            return (round(mx - fw / 2), round(py - fh / 2)), (round(fw), round(fh))
+            return (
+                round(offset[0] + mx - fw / 2),
+                round(py - fh / 2),
+            ), (round(fw), round(fh))
         else:
             # rw: 近似世界坐标换算 (保留旧逻辑)
             tgt = rt_info(layer_rt["rw"])
@@ -909,9 +1089,20 @@ def _face_placement(out_root, key, canvas_size, target_layer="key"):
         return None
 
 
-def apply_prefab_faces(out_root, key, prefab_key, img, default_expr, dest_png):
+def apply_prefab_faces(
+    out_root,
+    key,
+    prefab_key,
+    img,
+    default_expr,
+    dest_png,
+    layout=None,
+    export_extra=True,
+):
     """按游戏 SetExpression 贴表情: 默认表情写入 dest, 其余写成 _表情N。
 
+    export_extra=False 时只贴默认表情, 不导出 _表情N 差分 (快速测试用)。
+    注意主图由调用方先存, 这里只在有默认表情时覆盖。
     PoolMgr.GetPainting + ShipExpressionHelper:
       DefaultFaceless = (ship_skin_expression.default ~= "")
       为真时显示 face 并贴 default; 为空则隐藏 face (默认脸已画在底图/_rw)。
@@ -926,9 +1117,15 @@ def apply_prefab_faces(out_root, key, prefab_key, img, default_expr, dest_png):
         exprs = _list_face_exprs(out_root, prefab_key)
     if not exprs:
         return img
-    place = _face_placement(out_root, prefab_key, img.size, "key")
+    key_canvas = (layout or {}).get("key_canvas")
+    offset = (layout or {}).get("offset", (0, 0))
+    place = _face_placement(
+        out_root, prefab_key, img.size, "key", key_canvas=key_canvas, offset=offset
+    )
     if place is None and prefab_key != key:
-        place = _face_placement(out_root, key, img.size, "key")
+        place = _face_placement(
+            out_root, key, img.size, "key", key_canvas=key_canvas, offset=offset
+        )
     if not place:
         return img
     pos, fsize = place
@@ -936,6 +1133,8 @@ def apply_prefab_faces(out_root, key, prefab_key, img, default_expr, dest_png):
     main_expr = default_expr if default_expr and default_expr in exprs else None
     final = img
     for ex in exprs:
+        if not export_extra and (main_expr is None or ex != main_expr):
+            continue
         face = _load_face_image(out_root, key, ex)
         if face is None:
             face = _load_face_image(out_root, prefab_key, ex)
@@ -977,8 +1176,14 @@ def _paste_face(target, face, pos):
     return target
 
 
-def restore_prefab_painting(out_root, prefab_key):
-    """按游戏 setPaintingPrefab 还原: key 底图 + layers(含人物 _rw / _front)。"""
+def restore_prefab_painting(out_root, prefab_key, return_layout=False):
+    """按游戏 setPaintingPrefab 还原: key 底图 + layers(含人物 _rw / _front)。
+
+    画布 = key 画布 ∪ 全部子层 box (Unity 不裁剪 RectTransform 外的 mesh),
+    只按 key 的 mRawSpriteSize 裁剪会丢掉子层越界的部分 (如 kaiersheng_jz
+    左右两侧, 结果只剩中间一块)。
+    return_layout=True 时返回 (img, layout), layout 供贴表情换算坐标。
+    """
     prefab_key = _resolve_prefab_key(out_root, prefab_key)
     painting_dir = os.path.join(out_root, "Assets", "painting")
     raw = _layer_raw_size(out_root, prefab_key)
@@ -996,9 +1201,12 @@ def restore_prefab_painting(out_root, prefab_key):
     if img is None and raw_size:
         img = Image.new("RGBA", raw_size, (0, 0, 0, 0))
     if img is None:
-        return None
+        return (None, None) if return_layout else None
+    layout = _paint_layout(out_root, prefab_key, img.size, layers)
     if layers:
-        img = _composite_paint_layers(out_root, prefab_key, img)
+        img = _composite_paint_layers(out_root, prefab_key, img, layout)
+    if return_layout:
+        return img, layout
     return img
 
 
